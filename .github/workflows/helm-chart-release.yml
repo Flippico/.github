@@ -1,0 +1,116 @@
+# Publishes a service's Helm chart to registry.flippi.co for the new cluster
+# (k8s2.0). ArgoCD installs the newest chart version that matches the app's
+# rule, so a release needs no commit in azure-infra and no cluster access.
+#
+# The chart version is the release version. A version is published once:
+# if oci://<registry>/charts/<chart>:<version> already exists the job does
+# nothing, so pushes without a version bump release nothing.
+#
+# Steps: tag the image that was built for this commit with the version
+# (no rebuild), set version/appVersion and app.image.tag, package, push.
+#
+# Caller (service repo, after its image build):
+#   publish-chart:
+#     needs: [version, build]
+#     uses: Flippico/.github/.github/workflows/helm-chart-release.yml@main
+#     with:
+#       version: ${{ needs.version.outputs.version }}
+#       image-name: cognicloud-api
+#       source-tag: ${{ github.sha }}
+#     secrets: inherit   # DOCKER_PROD_REGISTRY, _LOGIN, _PASSWORD
+name: Helm chart release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release version (semver), used for the chart and the image tag.
+        type: string
+        required: true
+      image-name:
+        description: Image name in the registry, e.g. cognicloud-api.
+        type: string
+        required: true
+      source-tag:
+        description: The image tag CI pushed for this commit (usually the commit SHA).
+        type: string
+        required: true
+      chart-path:
+        type: string
+        default: chart
+    outputs:
+      published:
+        description: "true when this run pushed a new chart version"
+        value: ${{ jobs.release.outputs.published }}
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Publish chart ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.push.outputs.published }}
+    env:
+      REGISTRY: ${{ secrets.DOCKER_PROD_REGISTRY }}
+      VERSION: ${{ inputs.version }}
+      CHART_PATH: ${{ inputs.chart-path }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::not a semver version: $VERSION"; exit 1; }
+          echo "CHART=$(yq -r .name "$CHART_PATH/Chart.yaml")" >> "$GITHUB_ENV"
+
+      - uses: azure/setup-helm@v4
+
+      - name: Log in to the registry
+        env:
+          LOGIN: ${{ secrets.DOCKER_PROD_REGISTRY_LOGIN }}
+          PASSWORD: ${{ secrets.DOCKER_PROD_REGISTRY_PASSWORD }}
+        run: |
+          echo "$PASSWORD" | helm registry login "$REGISTRY" -u "$LOGIN" --password-stdin
+          echo "$PASSWORD" | docker login "$REGISTRY" -u "$LOGIN" --password-stdin
+
+      - name: Already published?
+        id: exists
+        run: |
+          if helm show chart "oci://$REGISTRY/charts/$CHART" --version "$VERSION" >/dev/null 2>&1; then
+            echo "::notice::$CHART $VERSION is already published; nothing to release (bump the version to release)."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tag the image with the version
+        if: steps.exists.outputs.exists == 'false'
+        run: |
+          docker buildx imagetools create \
+            -t "$REGISTRY/${{ inputs.image-name }}:$VERSION" \
+            "$REGISTRY/${{ inputs.image-name }}:${{ inputs.source-tag }}"
+
+      - name: Set the version in the chart
+        if: steps.exists.outputs.exists == 'false'
+        run: |
+          yq -i ".version = \"$VERSION\" | .appVersion = \"$VERSION\"" "$CHART_PATH/Chart.yaml"
+          yq -i ".app.image.tag = \"$VERSION\"" "$CHART_PATH/values.yaml"
+
+      - name: Lint
+        if: steps.exists.outputs.exists == 'false'
+        run: |
+          helm dependency build "$CHART_PATH"
+          for f in "$CHART_PATH"/values.*.yaml; do
+            [ -e "$f" ] || continue
+            echo "lint with $f"; helm lint "$CHART_PATH" -f "$f"
+          done
+
+      - name: Package and push
+        id: push
+        if: steps.exists.outputs.exists == 'false'
+        run: |
+          helm package "$CHART_PATH" -d "$RUNNER_TEMP/chart"
+          helm push "$RUNNER_TEMP/chart/$CHART-$VERSION.tgz" "oci://$REGISTRY/charts"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+          echo "### Published \`$CHART\` $VERSION" >> "$GITHUB_STEP_SUMMARY"
